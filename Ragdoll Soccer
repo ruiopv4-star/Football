@@ -1,0 +1,1151 @@
+--[[
+  Ragdoll Soccer — Slide Toolkit
+  GUI มีธีม/ลายหลายแบบ · ลากย้ายได้ · มีปุ่มลอยกดซ่อน/แสดง (ลากย้ายได้)
+  1) แสดงรัศมีสไลด์รอบตัวเรา + บอกว่าผู้เล่นคนไหนอยู่ในระยะ ("โดน 100%" = คิดชดเชยปิงแล้วยังอยู่ในระยะแน่ ๆ)
+  2) แสดงตำแหน่งตัวเราที่เซิร์ฟเวอร์เห็น (ย้อนตามปิง) เป็นกล่องสี่เหลี่ยมใส ๆ
+  หมายเหตุ: ดัมพ์เกมไม่มีค่ารัศมีสไลด์จริง → ตั้งค่าเองด้วยสไลเดอร์ หรือกด "ค้นหาค่าจากสคริปต์เกม"
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local CoreGui = game:GetService("CoreGui")
+local Stats = game:GetService("Stats")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LP = Players.LocalPlayer
+local env = (getgenv and getgenv()) or _G
+
+if env.__RS_TOOLKIT_CLEANUP then
+    pcall(env.__RS_TOOLKIT_CLEANUP)
+    env.__RS_TOOLKIT_CLEANUP = nil
+end
+
+local alive = true
+local conns = {}
+local function keep(c)
+    conns[#conns + 1] = c
+    return c
+end
+
+------------------------------------------------------------------
+-- SETTINGS
+------------------------------------------------------------------
+local SETTINGS_FILE = "RS_Toolkit.json"
+local DEFAULTS = {
+    ShowRing = true,
+    ShowTags = true,
+    Highlight = true,
+    LagSafe = true,
+    SlideRadius = 8,
+    SlideVert = 6,
+    Ghost = true,
+    PingMul = 0.5,
+    ManualPing = false,
+    ManualMs = 80,
+    Theme = 1,
+    Opacity = 0.12,
+}
+local CFG = {}
+for k, v in pairs(DEFAULTS) do
+    CFG[k] = v
+end
+pcall(function()
+    if isfile and readfile and isfile(SETTINGS_FILE) then
+        local data = HttpService:JSONDecode(readfile(SETTINGS_FILE))
+        for k, v in pairs(data) do
+            if DEFAULTS[k] ~= nil and type(v) == type(DEFAULTS[k]) then
+                CFG[k] = v
+            end
+        end
+    end
+end)
+local saveQueued = false
+local function queueSave()
+    if saveQueued then
+        return
+    end
+    saveQueued = true
+    task.delay(1.2, function()
+        saveQueued = false
+        pcall(function()
+            if writefile then
+                writefile(SETTINGS_FILE, HttpService:JSONEncode(CFG))
+            end
+        end)
+    end)
+end
+
+------------------------------------------------------------------
+-- HELPERS
+------------------------------------------------------------------
+local function rootOf(char)
+    if not char then
+        return nil
+    end
+    return char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Pelvis") or char.PrimaryPart
+        or char:FindFirstChildWhichIsA("BasePart")
+end
+
+local pingEma = nil
+local function getPingMs()
+    if CFG.ManualPing then
+        return CFG.ManualMs
+    end
+    local raw = nil
+    local a = LP:GetAttribute("Ping") -- เกมนี้เก็บปิงไว้ที่ attribute
+    if type(a) == "number" then
+        raw = a
+    end
+    if not raw then
+        local ok, v = pcall(function()
+            return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+        end)
+        if ok and type(v) == "number" then
+            raw = v
+        end
+    end
+    if not raw then
+        local ok2, v2 = pcall(function()
+            return LP:GetNetworkPing() * 2000
+        end)
+        raw = (ok2 and v2) or 60
+    end
+    pingEma = pingEma and (pingEma * 0.85 + raw * 0.15) or raw
+    return pingEma
+end
+
+local function floorY(pos, ignore)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = ignore
+    local res = workspace:Raycast(pos, Vector3.new(0, -30, 0), params)
+    return res and res.Position.Y or (pos.Y - 3)
+end
+
+------------------------------------------------------------------
+-- THEMES (ลายต่าง ๆ)
+------------------------------------------------------------------
+local function stripes(c1, c2, n)
+    local pts = {}
+    local eps = 0.0008
+    for i = 0, n - 1 do
+        local col = (i % 2 == 0) and c1 or c2
+        local t0 = i / n
+        local t1 = (i + 1) / n
+        pts[#pts + 1] = ColorSequenceKeypoint.new(i == 0 and 0 or (t0 + eps), col)
+        pts[#pts + 1] = ColorSequenceKeypoint.new(i == n - 1 and 1 or (t1 - eps), col)
+    end
+    return ColorSequence.new(pts)
+end
+
+local function grad(c1, c2, c3)
+    if c3 then
+        return ColorSequence.new({
+            ColorSequenceKeypoint.new(0, c1),
+            ColorSequenceKeypoint.new(0.5, c2),
+            ColorSequenceKeypoint.new(1, c3),
+        })
+    end
+    return ColorSequence.new(c1, c2)
+end
+
+local THEMES = {
+    {
+        name = "ดึกสงบ",
+        seq = grad(Color3.fromRGB(12, 14, 22), Color3.fromRGB(28, 32, 52)), rot = 90,
+        row = Color3.fromRGB(34, 38, 56), text = Color3.fromRGB(232, 236, 245), dim = Color3.fromRGB(150, 158, 180),
+        accent = Color3.fromRGB(90, 150, 255), title = Color3.fromRGB(24, 28, 44),
+    },
+    {
+        name = "นีออนม่วง",
+        seq = grad(Color3.fromRGB(26, 8, 46), Color3.fromRGB(70, 16, 96), Color3.fromRGB(18, 6, 40)), rot = 35,
+        row = Color3.fromRGB(60, 24, 86), text = Color3.fromRGB(250, 235, 255), dim = Color3.fromRGB(190, 150, 220),
+        accent = Color3.fromRGB(255, 70, 220), title = Color3.fromRGB(44, 12, 66),
+    },
+    {
+        name = "ซากุระลายทาง",
+        seq = stripes(Color3.fromRGB(70, 32, 48), Color3.fromRGB(88, 40, 60), 9), rot = 45,
+        row = Color3.fromRGB(96, 50, 70), text = Color3.fromRGB(255, 240, 246), dim = Color3.fromRGB(226, 170, 192),
+        accent = Color3.fromRGB(255, 130, 170), title = Color3.fromRGB(60, 26, 40),
+    },
+    {
+        name = "เมทริกซ์ลายเส้น",
+        seq = stripes(Color3.fromRGB(4, 18, 8), Color3.fromRGB(8, 30, 14), 9), rot = 0,
+        row = Color3.fromRGB(12, 44, 22), text = Color3.fromRGB(200, 255, 215), dim = Color3.fromRGB(110, 190, 130),
+        accent = Color3.fromRGB(60, 255, 120), title = Color3.fromRGB(4, 24, 10),
+    },
+    {
+        name = "พระอาทิตย์ตก",
+        seq = grad(Color3.fromRGB(58, 16, 40), Color3.fromRGB(150, 50, 40), Color3.fromRGB(230, 130, 50)), rot = 90,
+        row = Color3.fromRGB(92, 36, 40), text = Color3.fromRGB(255, 244, 230), dim = Color3.fromRGB(240, 190, 150),
+        accent = Color3.fromRGB(255, 190, 70), title = Color3.fromRGB(70, 22, 36),
+    },
+    {
+        name = "น้ำแข็งลายเฉียง",
+        seq = stripes(Color3.fromRGB(14, 36, 56), Color3.fromRGB(20, 52, 78), 9), rot = -45,
+        row = Color3.fromRGB(24, 66, 94), text = Color3.fromRGB(230, 248, 255), dim = Color3.fromRGB(140, 195, 225),
+        accent = Color3.fromRGB(90, 220, 255), title = Color3.fromRGB(10, 28, 46),
+    },
+    {
+        name = "สนามหญ้า",
+        seq = stripes(Color3.fromRGB(18, 56, 28), Color3.fromRGB(24, 70, 36), 7), rot = 90,
+        row = Color3.fromRGB(30, 84, 46), text = Color3.fromRGB(240, 255, 240), dim = Color3.fromRGB(160, 215, 170),
+        accent = Color3.fromRGB(255, 255, 255), title = Color3.fromRGB(14, 44, 22),
+    },
+}
+local function T()
+    return THEMES[math.clamp(CFG.Theme, 1, #THEMES)]
+end
+local GOOD = Color3.fromRGB(70, 220, 110)
+local WARN = Color3.fromRGB(255, 205, 70)
+local BAD = Color3.fromRGB(235, 80, 70)
+
+------------------------------------------------------------------
+-- UI parent + world adornments folder
+------------------------------------------------------------------
+local function pickParent()
+    if gethui then
+        local ok, h = pcall(gethui)
+        if ok and h then
+            return h
+        end
+    end
+    local ok2 = pcall(function()
+        return CoreGui.Name
+    end)
+    if ok2 then
+        return CoreGui
+    end
+    return LP:WaitForChild("PlayerGui")
+end
+local guiParent = pickParent()
+
+local worldFolder = Instance.new("Folder")
+worldFolder.Name = "RS_World"
+pcall(function()
+    worldFolder.Parent = guiParent
+end)
+if not worldFolder.Parent then
+    worldFolder.Parent = LP:WaitForChild("PlayerGui")
+end
+
+------------------------------------------------------------------
+-- UI core
+------------------------------------------------------------------
+local themed = {} -- { obj, prop, key }
+local function paint(obj, prop, key)
+    themed[#themed + 1] = { obj = obj, prop = prop, key = key }
+    pcall(function()
+        obj[prop] = T()[key]
+    end)
+    return obj
+end
+
+local function new(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props or {}) do
+        o[k] = v
+    end
+    if parent then
+        o.Parent = parent
+    end
+    return o
+end
+local function corner(o, r)
+    return new("UICorner", { CornerRadius = UDim.new(0, r or 8) }, o)
+end
+
+local binders = {}
+local function bind(fn)
+    binders[#binders + 1] = fn
+    pcall(fn)
+end
+local function refreshAll()
+    for _, f in ipairs(binders) do
+        pcall(f)
+    end
+end
+
+local gui = new("ScreenGui", {
+    Name = "RS_Toolkit",
+    ResetOnSpawn = false,
+    DisplayOrder = 100000,
+    IgnoreGuiInset = false,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+})
+local parented = false
+pcall(function()
+    gui.Parent = guiParent
+    parented = gui.Parent ~= nil
+end)
+if not parented then
+    gui.Parent = LP:WaitForChild("PlayerGui")
+end
+
+local cam0 = workspace.CurrentCamera
+local vp = (cam0 and cam0.ViewportSize) or Vector2.new(800, 400)
+local PW = math.clamp(math.floor(vp.X * 0.46), 270, 360)
+local PH = math.clamp(math.floor(vp.Y * 0.86), 220, 480)
+local TH, TABH = 30, 28
+
+local panel = new("Frame", {
+    Name = "Panel",
+    Size = UDim2.fromOffset(PW, PH),
+    Position = UDim2.fromOffset(60, 8),
+    BackgroundColor3 = Color3.new(1, 1, 1),
+    BackgroundTransparency = CFG.Opacity,
+    BorderSizePixel = 0,
+    Active = true,
+    ClipsDescendants = true,
+}, gui)
+corner(panel, 10)
+local panelGrad = new("UIGradient", {}, panel)
+local panelStroke = new("UIStroke", { Thickness = 1.6 }, panel)
+paint(panelStroke, "Color", "accent")
+
+local titleBar = new("Frame", {
+    Size = UDim2.new(1, 0, 0, TH),
+    BorderSizePixel = 0,
+    BackgroundTransparency = 0.1,
+    Active = true,
+}, panel)
+paint(titleBar, "BackgroundColor3", "title")
+local titleLbl = new("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(10, 0),
+    Size = UDim2.new(1, -50, 1, 0),
+    Text = "Ragdoll Soccer · Slide Toolkit",
+    Font = Enum.Font.GothamBold,
+    TextSize = 13,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, titleBar)
+paint(titleLbl, "TextColor3", "text")
+local collapseBtn = new("TextButton", {
+    AnchorPoint = Vector2.new(1, 0.5),
+    Position = UDim2.new(1, -6, 0.5, 0),
+    Size = UDim2.fromOffset(32, 22),
+    Text = "-",
+    Font = Enum.Font.GothamBold,
+    TextSize = 16,
+    BorderSizePixel = 0,
+}, titleBar)
+paint(collapseBtn, "BackgroundColor3", "row")
+paint(collapseBtn, "TextColor3", "text")
+corner(collapseBtn, 6)
+
+-- ลากย้าย (แยกแตะ/ลากได้: onTap เรียกเมื่อแตะโดยไม่ลาก)
+local function makeDraggable(target, handle, onTap)
+    local dragging, dragInput, startInput, startPos, moved = false, nil, nil, nil, false
+    keep(handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging, moved = true, false
+            dragInput = input
+            startInput = input.Position
+            startPos = target.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                    if not moved and onTap then
+                        onTap()
+                    end
+                end
+            end)
+        end
+    end))
+    keep(UserInputService.InputChanged:Connect(function(input)
+        if not dragging or not dragInput then
+            return
+        end
+        local mouseMove = input.UserInputType == Enum.UserInputType.MouseMovement
+            and dragInput.UserInputType == Enum.UserInputType.MouseButton1
+        if mouseMove or input == dragInput then
+            local d = input.Position - startInput
+            if d.Magnitude > 6 then
+                moved = true
+            end
+            if moved then
+                local cam = workspace.CurrentCamera
+                local v = (cam and cam.ViewportSize) or Vector2.new(800, 400)
+                local sz = target.AbsoluteSize
+                local x = math.clamp(startPos.X.Offset + d.X, 0, math.max(0, v.X - sz.X))
+                local y = math.clamp(startPos.Y.Offset + d.Y, 0, math.max(0, v.Y - math.min(sz.Y, TH) - 10))
+                target.Position = UDim2.fromOffset(x, y)
+            end
+        end
+    end))
+end
+makeDraggable(panel, titleBar, nil)
+
+-- ปุ่มลอยซ่อน/แสดง (ลากย้ายได้)
+local floatBtn = new("TextButton", {
+    Name = "Toggle",
+    Size = UDim2.fromOffset(42, 42),
+    Position = UDim2.fromOffset(8, 8),
+    Text = "RS",
+    Font = Enum.Font.GothamBold,
+    TextSize = 13,
+    BorderSizePixel = 0,
+    AutoButtonColor = false,
+    ZIndex = 5,
+}, gui)
+paint(floatBtn, "BackgroundColor3", "title")
+paint(floatBtn, "TextColor3", "accent")
+new("UICorner", { CornerRadius = UDim.new(1, 0) }, floatBtn)
+local floatStroke = new("UIStroke", { Thickness = 2 }, floatBtn)
+paint(floatStroke, "Color", "accent")
+makeDraggable(floatBtn, floatBtn, function()
+    panel.Visible = not panel.Visible
+end)
+
+local tabBar = new("Frame", {
+    Position = UDim2.fromOffset(0, TH),
+    Size = UDim2.new(1, 0, 0, TABH),
+    BackgroundTransparency = 1,
+}, panel)
+local pageHolder = new("Frame", {
+    Position = UDim2.fromOffset(0, TH + TABH),
+    Size = UDim2.new(1, 0, 1, -(TH + TABH)),
+    BackgroundTransparency = 1,
+}, panel)
+local pages, tabBtns = {}, {}
+local currentPage = "slide"
+
+local function showPage(name)
+    currentPage = name
+    for n, p in pairs(pages) do
+        p.Visible = (n == name)
+    end
+    for n, b in pairs(tabBtns) do
+        b.BackgroundColor3 = (n == name) and T().accent or T().row
+        b.TextColor3 = (n == name) and Color3.new(0, 0, 0) or T().dim
+    end
+end
+
+local function makePage(name, label, index, total)
+    local b = new("TextButton", {
+        Position = UDim2.new((index - 1) / total, 3, 0, 2),
+        Size = UDim2.new(1 / total, -6, 1, -4),
+        Text = label,
+        Font = Enum.Font.GothamBold,
+        TextSize = 12,
+        BorderSizePixel = 0,
+    }, tabBar)
+    corner(b, 6)
+    tabBtns[name] = b
+    local page = new("ScrollingFrame", {
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 4,
+        CanvasSize = UDim2.new(),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        ScrollingDirection = Enum.ScrollingDirection.Y,
+        ElasticBehavior = Enum.ElasticBehavior.Never,
+        Visible = false,
+    }, pageHolder)
+    paint(page, "ScrollBarImageColor3", "dim")
+    new("UIListLayout", { Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder }, page)
+    new("UIPadding", {
+        PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 10),
+        PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 10),
+    }, page)
+    pages[name] = page
+    keep(b.Activated:Connect(function()
+        showPage(name)
+    end))
+    return page
+end
+
+local pageSlide = makePage("slide", "สไลด์", 1, 3)
+local pagePing = makePage("ping", "ปิง", 2, 3)
+local pageTheme = makePage("theme", "ธีม", 3, 3)
+
+local collapsed = false
+keep(collapseBtn.Activated:Connect(function()
+    collapsed = not collapsed
+    tabBar.Visible = not collapsed
+    pageHolder.Visible = not collapsed
+    collapseBtn.Text = collapsed and "+" or "-"
+    panel.Size = UDim2.fromOffset(PW, collapsed and TH or PH)
+end))
+
+------------------------------------------------------------------
+-- widgets
+------------------------------------------------------------------
+local applyAll -- forward
+
+local function setCfg(key, value)
+    if CFG[key] == value then
+        return
+    end
+    CFG[key] = value
+    if key == "Theme" or key == "Opacity" then
+        applyAll()
+    end
+    refreshAll()
+    queueSave()
+end
+
+local function makeHeader(page, text, order)
+    local l = new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1, Text = text,
+        Font = Enum.Font.GothamBold, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = order,
+    }, page)
+    return paint(l, "TextColor3", "accent")
+end
+
+local function makeNote(page, text, order, key)
+    local l = new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+        Text = text, Font = Enum.Font.Gotham, TextSize = 11, TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, LayoutOrder = order,
+    }, page)
+    return paint(l, "TextColor3", key or "dim")
+end
+
+local function makeRow(page, h, order)
+    local row = new("Frame", {
+        Size = UDim2.new(1, 0, 0, h), BackgroundTransparency = 0.25, BorderSizePixel = 0, LayoutOrder = order,
+    }, page)
+    paint(row, "BackgroundColor3", "row")
+    corner(row, 8)
+    return row
+end
+
+local function makeToggle(page, text, key, order)
+    local row = makeRow(page, 34, order)
+    local l = new("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -70, 1, 0),
+        Text = text, Font = Enum.Font.Gotham, TextSize = 12, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+    paint(l, "TextColor3", "text")
+    local btn = new("TextButton", {
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(50, 24),
+        Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, AutoButtonColor = false,
+    }, row)
+    new("UICorner", { CornerRadius = UDim.new(1, 0) }, btn)
+    bind(function()
+        local on = CFG[key]
+        btn.Text = on and "ON" or "OFF"
+        btn.BackgroundColor3 = on and GOOD or BAD
+    end)
+    keep(btn.Activated:Connect(function()
+        setCfg(key, not CFG[key])
+    end))
+    return row
+end
+
+local function makeSlider(page, text, key, minV, maxV, step, fmt, order)
+    local row = makeRow(page, 54, order)
+    local l = new("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.fromOffset(10, 3), Size = UDim2.new(1, -100, 0, 20),
+        Text = text, Font = Enum.Font.Gotham, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+    paint(l, "TextColor3", "text")
+    local valLbl = new("TextLabel", {
+        AnchorPoint = Vector2.new(1, 0), BackgroundTransparency = 1, Position = UDim2.new(1, -10, 0, 3),
+        Size = UDim2.fromOffset(86, 20), Text = "", Font = Enum.Font.GothamBold, TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Right,
+    }, row)
+    paint(valLbl, "TextColor3", "accent")
+    local function mkBtn(txt, anchor, pos)
+        local b = new("TextButton", {
+            AnchorPoint = anchor, Position = pos, Size = UDim2.fromOffset(30, 24), BackgroundColor3 = Color3.new(0, 0, 0),
+            BackgroundTransparency = 0.5, Text = txt, Font = Enum.Font.GothamBold, TextSize = 16, BorderSizePixel = 0,
+        }, row)
+        paint(b, "TextColor3", "text")
+        corner(b, 6)
+        return b
+    end
+    local minus = mkBtn("-", Vector2.new(0, 0), UDim2.fromOffset(6, 25))
+    local plus = mkBtn("+", Vector2.new(1, 0), UDim2.new(1, -6, 0, 25))
+    local bar = new("Frame", {
+        Position = UDim2.new(0, 46, 0, 33), Size = UDim2.new(1, -92, 0, 8), BackgroundColor3 = Color3.new(0, 0, 0),
+        BackgroundTransparency = 0.5, BorderSizePixel = 0,
+    }, row)
+    corner(bar, 4)
+    local fill = new("Frame", { Size = UDim2.new(0, 0, 1, 0), BorderSizePixel = 0 }, bar)
+    paint(fill, "BackgroundColor3", "accent")
+    corner(fill, 4)
+    local knob = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.fromOffset(16, 16),
+        BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0,
+    }, bar)
+    new("UICorner", { CornerRadius = UDim.new(1, 0) }, knob)
+    local hit = new("TextButton", {
+        Position = UDim2.new(0, -6, 0, -10), Size = UDim2.new(1, 12, 1, 20), BackgroundTransparency = 1, Text = "",
+    }, bar)
+
+    local function snap(v)
+        v = math.clamp(v, minV, maxV)
+        v = math.floor(v / step + 0.5) * step
+        return math.clamp(v, minV, maxV)
+    end
+    bind(function()
+        local v = CFG[key]
+        local t = math.clamp((v - minV) / (maxV - minV), 0, 1)
+        fill.Size = UDim2.new(t, 0, 1, 0)
+        knob.Position = UDim2.new(t, 0, 0.5, 0)
+        valLbl.Text = string.format(fmt, v)
+    end)
+    keep(minus.Activated:Connect(function()
+        setCfg(key, snap(CFG[key] - step))
+    end))
+    keep(plus.Activated:Connect(function()
+        setCfg(key, snap(CFG[key] + step))
+    end))
+    local dragging, dragInput = false, nil
+    local function applyX(x)
+        local t = (x - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1)
+        setCfg(key, snap(minV + math.clamp(t, 0, 1) * (maxV - minV)))
+    end
+    keep(hit.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging, dragInput = true, input
+            page.ScrollingEnabled = false
+            applyX(input.Position.X)
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                    page.ScrollingEnabled = true
+                end
+            end)
+        end
+    end))
+    keep(UserInputService.InputChanged:Connect(function(input)
+        if not dragging or not dragInput then
+            return
+        end
+        local mouseMove = input.UserInputType == Enum.UserInputType.MouseMovement
+            and dragInput.UserInputType == Enum.UserInputType.MouseButton1
+        if mouseMove or input == dragInput then
+            applyX(input.Position.X)
+        end
+    end))
+    return row
+end
+
+local function makeButtonRow(page, labels, callbacks, order)
+    local row = new("Frame", { Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1, LayoutOrder = order }, page)
+    local n = #labels
+    for i, text in ipairs(labels) do
+        local b = new("TextButton", {
+            Position = UDim2.new((i - 1) / n, 2, 0, 0), Size = UDim2.new(1 / n, -4, 1, 0),
+            BackgroundTransparency = 0.25, Text = text, Font = Enum.Font.GothamBold, TextSize = 12,
+            TextWrapped = true, BorderSizePixel = 0,
+        }, row)
+        paint(b, "BackgroundColor3", "row")
+        paint(b, "TextColor3", "text")
+        corner(b, 8)
+        local st = new("UIStroke", { Thickness = 1 }, b)
+        paint(st, "Color", "accent")
+        keep(b.Activated:Connect(callbacks[i]))
+    end
+    return row
+end
+
+------------------------------------------------------------------
+-- ธีม
+------------------------------------------------------------------
+applyAll = function()
+    local th = T()
+    panelGrad.Color = th.seq
+    panelGrad.Rotation = th.rot
+    panel.BackgroundTransparency = CFG.Opacity
+    for _, e in ipairs(themed) do
+        pcall(function()
+            e.obj[e.prop] = th[e.key]
+        end)
+    end
+    showPage(currentPage)
+end
+
+------------------------------------------------------------------
+-- FEATURE 1: รัศมีสไลด์ + ผู้เล่นในระยะ
+------------------------------------------------------------------
+local ring = Instance.new("CylinderHandleAdornment")
+ring.Name = "SlideRing"
+ring.Adornee = workspace.Terrain
+ring.AlwaysOnTop = true
+ring.ZIndex = 2
+ring.Height = 0.15
+ring.Transparency = 0.45
+ring.Color3 = GOOD
+ring.Visible = false
+ring.Parent = worldFolder
+
+local ringSafe = Instance.new("CylinderHandleAdornment") -- วงใน: ระยะที่ "ชัวร์" เมื่อคิดชดเชยปิงของเป้าที่วิ่งหนี
+ringSafe.Name = "SlideRingSafe"
+ringSafe.Adornee = workspace.Terrain
+ringSafe.AlwaysOnTop = true
+ringSafe.ZIndex = 3
+ringSafe.Height = 0.15
+ringSafe.Transparency = 0.7
+ringSafe.Color3 = Color3.fromRGB(255, 255, 255)
+ringSafe.Visible = false
+ringSafe.Parent = worldFolder
+
+local tags = {} -- [Player] = { bb, lbl, hl }
+local slideState = { inSure = 0, inMaybe = 0 }
+
+local function destroyTag(plr)
+    local t = tags[plr]
+    tags[plr] = nil
+    if t then
+        pcall(function()
+            t.bb:Destroy()
+        end)
+        pcall(function()
+            t.hl:Destroy()
+        end)
+    end
+end
+
+local function ensureTag(plr, char, root)
+    local t = tags[plr]
+    if t and t.bb.Parent and t.hl.Parent then
+        if t.bb.Adornee ~= root then
+            t.bb.Adornee = root
+        end
+        if t.hl.Adornee ~= char then
+            t.hl.Adornee = char
+        end
+        return t
+    end
+    if t then
+        destroyTag(plr)
+    end
+    local hl = Instance.new("Highlight")
+    hl.FillTransparency = 0.65
+    hl.OutlineTransparency = 0
+    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    hl.Adornee = char
+    hl.Parent = worldFolder
+    local bb = Instance.new("BillboardGui")
+    bb.Size = UDim2.fromOffset(170, 40)
+    bb.AlwaysOnTop = true
+    bb.StudsOffsetWorldSpace = Vector3.new(0, 4, 0)
+    bb.Adornee = root
+    bb.Parent = worldFolder
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.fromScale(1, 1)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 13
+    lbl.TextStrokeTransparency = 0.3
+    lbl.TextColor3 = Color3.new(1, 1, 1)
+    lbl.Parent = bb
+    t = { bb = bb, lbl = lbl, hl = hl }
+    tags[plr] = t
+    return t
+end
+
+local evalAcc = 0
+local function updateSlide(dt)
+    local myChar = LP.Character
+    local myRoot = rootOf(myChar)
+    if not myRoot then
+        ring.Visible, ringSafe.Visible = false, false
+        return
+    end
+    local ping = getPingMs()
+    local delay = (ping / 1000) * CFG.PingMul -- เวลาหน่วยทางเดียว (วินาที)
+    local R = CFG.SlideRadius
+
+    -- วงรัศมีรอบตัว
+    if CFG.ShowRing then
+        local pos = myRoot.Position
+        local y = floorY(pos, { myChar }) + 0.15
+        local base = CFrame.new(pos.X, y, pos.Z) * CFrame.Angles(math.pi / 2, 0, 0)
+        ring.CFrame = base
+        ring.Radius = R
+        ring.InnerRadius = math.max(R - 0.35, 0.1)
+        ring.Color3 = T().accent
+        ring.Visible = true
+        ringSafe.Visible = false
+    else
+        ring.Visible, ringSafe.Visible = false, false
+    end
+
+    evalAcc = evalAcc + dt
+    if evalAcc < 0.08 then
+        return
+    end
+    evalAcc = 0
+
+    local shown = {}
+    local sure, maybe = 0, 0
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LP then
+            local char = plr.Character
+            local root = rootOf(char)
+            if root then
+                local dv = root.Position - myRoot.Position
+                local flat = Vector3.new(dv.X, 0, dv.Z).Magnitude
+                local dy = math.abs(dv.Y)
+                local v = root.AssemblyLinearVelocity
+                local flatSpeed = Vector3.new(v.X, 0, v.Z).Magnitude
+                local inRange = flat <= R and dy <= CFG.SlideVert
+                -- ชัวร์ 100%: ต่อให้เป้าวิ่งหนีเต็มที่ในช่วงหน่วงของปิง ก็ยังอยู่ในระยะ
+                local margin = CFG.LagSafe and (flatSpeed * delay * 2) or 0
+                local sureHit = inRange and (flat + margin <= R)
+                local status, col
+                if sureHit then
+                    status, col = "โดน 100%", GOOD
+                    sure = sure + 1
+                elseif inRange then
+                    status, col = "อาจโดน (เฉียด)", WARN
+                    maybe = maybe + 1
+                else
+                    status, col = "ไกล", BAD
+                end
+                if CFG.ShowTags or CFG.Highlight then
+                    local t = ensureTag(plr, char, root)
+                    shown[plr] = true
+                    t.bb.Enabled = CFG.ShowTags
+                    t.hl.Enabled = CFG.Highlight and inRange
+                    t.hl.FillColor = col
+                    t.hl.OutlineColor = col
+                    t.lbl.TextColor3 = col
+                    t.lbl.Text = string.format("%s\n%.1f studs · %s", plr.DisplayName, flat, status)
+                end
+            end
+        end
+    end
+    for plr in pairs(tags) do
+        if not shown[plr] then
+            destroyTag(plr)
+        end
+    end
+    slideState.inSure, slideState.inMaybe = sure, maybe
+end
+
+keep(Players.PlayerRemoving:Connect(function(plr)
+    destroyTag(plr)
+end))
+
+------------------------------------------------------------------
+-- FEATURE 2: ตำแหน่งจริงของเราที่เซิร์ฟเวอร์เห็น (ย้อนตามปิง) เป็นกล่องใส
+------------------------------------------------------------------
+local ghostBox = Instance.new("BoxHandleAdornment")
+ghostBox.Name = "ServerGhost"
+ghostBox.Adornee = workspace.Terrain
+ghostBox.AlwaysOnTop = true
+ghostBox.ZIndex = 1
+ghostBox.Transparency = 0.7
+ghostBox.Size = Vector3.new(3.2, 5.2, 3.2)
+ghostBox.Visible = false
+ghostBox.Parent = worldFolder
+
+local ghostEdge = Instance.new("SelectionBox") -- เส้นขอบให้เห็นชัดขึ้น
+ghostEdge.Name = "ServerGhostEdge"
+ghostEdge.LineThickness = 0.04
+ghostEdge.Transparency = 0.15
+ghostEdge.Visible = false
+ghostEdge.Parent = worldFolder
+local ghostPart = Instance.new("Part") -- ตัวอ้างอิงให้ SelectionBox (อยู่ใต้ Camera ไม่ถูก replicate)
+ghostPart.Name = "RS_GhostRef"
+ghostPart.Anchored = true
+ghostPart.CanCollide = false
+ghostPart.CanTouch = false
+ghostPart.CanQuery = false
+ghostPart.Transparency = 1
+ghostPart.Size = ghostBox.Size
+pcall(function()
+    ghostPart.Parent = workspace.CurrentCamera
+end)
+ghostEdge.Adornee = ghostPart
+
+local history = {} -- { t, p }
+local ghostInfo = { ms = 0, delay = 0, dist = 0 }
+local lastSizeAt, ghostSize = 0, Vector3.new(3.2, 5.2, 3.2)
+
+local function sampleAt(tq)
+    local n = #history
+    if n == 0 then
+        return nil
+    end
+    if tq <= history[1].t then
+        return history[1].p
+    end
+    for i = n, 2, -1 do
+        local a, b = history[i - 1], history[i]
+        if tq >= a.t and tq <= b.t then
+            local k = (tq - a.t) / math.max(b.t - a.t, 1e-4)
+            return a.p:Lerp(b.p, k)
+        end
+    end
+    return history[n].p
+end
+
+local function updateGhost()
+    local myChar = LP.Character
+    local root = rootOf(myChar)
+    if not root then
+        ghostBox.Visible, ghostEdge.Visible = false, false
+        return
+    end
+    local now = os.clock()
+    history[#history + 1] = { t = now, p = root.Position }
+    while #history > 2 and now - history[1].t > 3 do
+        table.remove(history, 1)
+    end
+    if now - lastSizeAt > 1 then
+        lastSizeAt = now
+        local ok, s = pcall(function()
+            return myChar:GetExtentsSize()
+        end)
+        if ok and s then
+            ghostSize = Vector3.new(math.clamp(s.X, 2.5, 6), math.clamp(s.Y, 4, 7), math.clamp(s.Z, 2.5, 6))
+        end
+    end
+    local ms = getPingMs()
+    local delay = (ms / 1000) * CFG.PingMul
+    local p = sampleAt(now - delay) or root.Position
+    ghostInfo.ms, ghostInfo.delay, ghostInfo.dist = ms, delay, (p - root.Position).Magnitude
+    if not CFG.Ghost then
+        ghostBox.Visible, ghostEdge.Visible = false, false
+        return
+    end
+    ghostBox.Size = ghostSize
+    ghostBox.CFrame = CFrame.new(p)
+    ghostBox.Color3 = T().accent
+    ghostBox.Visible = true
+    ghostPart.Size = ghostSize
+    ghostPart.CFrame = CFrame.new(p)
+    if not ghostPart.Parent then
+        pcall(function()
+            ghostPart.Parent = workspace.CurrentCamera
+        end)
+    end
+    ghostEdge.Color3 = T().accent
+    ghostEdge.Visible = true
+end
+
+------------------------------------------------------------------
+-- ค้นหาค่ารัศมีสไลด์จากสคริปต์เกม (decompile)
+------------------------------------------------------------------
+local findStatus = "ยังไม่ได้ค้นหา"
+local foundLines = ""
+local foundBest = nil
+local finding = false
+
+local function scanSlideConstants()
+    if not (getloadedmodules and decompile) then
+        return nil, nil, "executor ไม่รองรับ getloadedmodules/decompile"
+    end
+    local lines, best = {}, nil
+    local okM, mods = pcall(getloadedmodules)
+    if not okM or type(mods) ~= "table" then
+        return nil, nil, "อ่านโมดูลไม่ได้"
+    end
+    local KEYS = { "tackle", "slide", "bod", "mannequin", "charact", "config", "const", "setting", "physic", "ragdoll" }
+    local function nameMatch(n)
+        n = string.lower(n)
+        for _, k in ipairs(KEYS) do
+            if string.find(n, k, 1, true) then
+                return true
+            end
+        end
+        return false
+    end
+    local checked = 0
+    for _, m in ipairs(mods) do
+        if not alive then
+            break
+        end
+        if typeof(m) == "Instance" and m:IsA("ModuleScript") and nameMatch(m.Name) then
+            checked = checked + 1
+            local ok, src = pcall(decompile, m)
+            if ok and type(src) == "string" then
+                for line in string.gmatch(src, "[^\n]+") do
+                    local l = string.lower(line)
+                    if string.find(l, "slide", 1, true) and string.find(l, "%d") then
+                        local clean = (string.gsub(line, "^%s+", ""))
+                        if #lines < 14 then
+                            lines[#lines + 1] = m.Name .. ": " .. string.sub(clean, 1, 80)
+                        end
+                        local nm, num = string.match(line, "([%w_]*[Ss][Ll][Ii][Dd][Ee][%w_]*)%s*=%s*(%-?[%d%.]+)")
+                        if nm and num then
+                            local ln = string.lower(nm)
+                            local val = tonumber(num)
+                            if val and val >= 2 and val <= 40
+                                and (string.find(ln, "range", 1, true) or string.find(ln, "radius", 1, true)
+                                    or string.find(ln, "reach", 1, true) or string.find(ln, "dist", 1, true)
+                                    or string.find(ln, "hit", 1, true) or string.find(ln, "size", 1, true)) then
+                                best = best or { name = nm, value = val }
+                            end
+                        end
+                    end
+                end
+            end
+            task.wait()
+        end
+    end
+    -- ค่าที่เกมเก็บไว้เป็น Value/Attribute
+    pcall(function()
+        for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+            if d:IsA("ValueBase") and string.find(string.lower(d.Name), "slide", 1, true) and #lines < 14 then
+                lines[#lines + 1] = "Value " .. d:GetFullName() .. " = " .. tostring(d.Value)
+            end
+        end
+    end)
+    return lines, best, string.format("ตรวจโมดูลแล้ว %d ตัว", checked)
+end
+
+local function startFind()
+    if finding then
+        return
+    end
+    finding = true
+    findStatus = "กำลังค้นหา…"
+    task.spawn(function()
+        local ok, lines, best, msg = pcall(scanSlideConstants)
+        finding = false
+        if not ok then
+            findStatus = "ล้มเหลว: " .. tostring(lines)
+            return
+        end
+        if not lines then
+            findStatus = msg or "ล้มเหลว"
+            return
+        end
+        foundBest = best
+        foundLines = (#lines > 0) and table.concat(lines, "\n") or "(ไม่พบบรรทัดที่เกี่ยวกับ slide)"
+        if best then
+            findStatus = string.format("%s · เจอ %s = %s", msg, best.name, tostring(best.value))
+        else
+            findStatus = msg .. " · ไม่พบค่ารัศมีที่ชัดเจน (ดูบรรทัดด้านล่างแล้วตั้งเอง)"
+        end
+    end)
+end
+
+------------------------------------------------------------------
+-- หน้าต่าง ๆ
+------------------------------------------------------------------
+makeHeader(pageSlide, "รัศมีสไลด์ (ประมาณการ — ตั้งค่าได้)", 1)
+makeToggle(pageSlide, "แสดงวงรัศมีสไลด์รอบตัว", "ShowRing", 2)
+makeSlider(pageSlide, "รัศมีสไลด์ (studs)", "SlideRadius", 2, 30, 0.5, "%.1f", 3)
+makeSlider(pageSlide, "ความสูงที่นับว่าโดน (studs)", "SlideVert", 2, 15, 1, "%d", 4)
+makeToggle(pageSlide, "ป้ายชื่อ+ระยะ ผู้เล่นอื่น", "ShowTags", 5)
+makeToggle(pageSlide, "ไฮไลต์คนที่อยู่ในระยะ", "Highlight", 6)
+makeToggle(pageSlide, "ชดเชยปิง (คิดว่าเป้าวิ่งหนี)", "LagSafe", 7)
+local slideLbl = makeNote(pageSlide, "", 8, "text")
+makeButtonRow(pageSlide, { "ค้นหาค่าจากสคริปต์เกม", "ใช้ค่าที่พบ" }, {
+    function()
+        startFind()
+    end,
+    function()
+        if foundBest then
+            setCfg("SlideRadius", math.clamp(foundBest.value, 2, 30))
+        end
+    end,
+}, 9)
+local findLbl = makeNote(pageSlide, "", 10, "text")
+local findLines = makeNote(pageSlide, "", 11, "dim")
+makeNote(pageSlide, "เขียว = โดน 100% (ในระยะแม้เป้าวิ่งหนีตามช่วงหน่วงของปิง) · เหลือง = อยู่ในระยะแต่เฉียด · แดง = ไกล · ค่ารัศมีจริงของเซิร์ฟเวอร์ผมไม่เห็นจากดัมพ์ ถ้าค้นหาไม่เจอให้ปรับสไลเดอร์จนวงตรงกับตอนสไลด์โดนจริง", 12)
+bind(function()
+    slideLbl.Text = string.format("ในระยะ: โดน 100%% %d คน · เฉียด %d คน", slideState.inSure, slideState.inMaybe)
+    findLbl.Text = findStatus
+    findLines.Text = foundLines
+end)
+
+makeHeader(pagePing, "ตำแหน่งของเราที่เซิร์ฟเวอร์เห็น", 1)
+makeToggle(pagePing, "แสดงกล่องใสตำแหน่งตามปิง", "Ghost", 2)
+makeSlider(pagePing, "ตัวคูณปิง (0.5 = ทางเดียว, 1.0 = ไป-กลับ)", "PingMul", 0.2, 2, 0.1, "%.1f", 3)
+makeToggle(pagePing, "ตั้งปิงเอง", "ManualPing", 4)
+makeSlider(pagePing, "ปิงที่ตั้งเอง (ms)", "ManualMs", 0, 500, 5, "%d", 5)
+local pingLbl = makeNote(pagePing, "", 6, "text")
+makeNote(pagePing, "กล่องแสดงตำแหน่งที่ตัวเราอยู่เมื่อ (ปิง × ตัวคูณ) ที่แล้ว ซึ่งใกล้เคียงสิ่งที่เซิร์ฟเวอร์รู้ตอนรับคำสั่งของเรา · ปิงอ่านจาก attribute 'Ping' ของเกม (ไม่มีก็ใช้ค่าจาก Stats)", 7)
+bind(function()
+    pingLbl.Text = string.format("ปิง %d ms · ย้อนหลัง %d ms · กล่องห่างตัวจริง %.1f studs", math.floor(ghostInfo.ms + 0.5), math.floor(ghostInfo.delay * 1000 + 0.5), ghostInfo.dist)
+end)
+
+makeHeader(pageTheme, "ธีม / ลาย", 1)
+for i, th in ipairs(THEMES) do
+    local row = makeRow(pageTheme, 34, 1 + i)
+    local sw = new("Frame", { Position = UDim2.fromOffset(8, 7), Size = UDim2.fromOffset(46, 20), BorderSizePixel = 0 }, row)
+    new("UIGradient", { Color = th.seq, Rotation = th.rot }, sw)
+    sw.BackgroundColor3 = Color3.new(1, 1, 1)
+    corner(sw, 5)
+    local b = new("TextButton", {
+        Position = UDim2.fromOffset(62, 0), Size = UDim2.new(1, -70, 1, 0), BackgroundTransparency = 1,
+        Text = th.name, Font = Enum.Font.GothamBold, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+    paint(b, "TextColor3", "text")
+    keep(b.Activated:Connect(function()
+        setCfg("Theme", i)
+    end))
+end
+makeSlider(pageTheme, "ความโปร่งใสแผง", "Opacity", 0, 0.8, 0.05, "%.2f", 20)
+makeButtonRow(pageTheme, { "ซ่อนหน้าต่าง (กดปุ่ม RS เพื่อเปิด)", "ปิดสคริปต์ (Unload)" }, {
+    function()
+        panel.Visible = false
+    end,
+    function()
+        if env.__RS_TOOLKIT_CLEANUP then
+            env.__RS_TOOLKIT_CLEANUP()
+        end
+    end,
+}, 21)
+makeNote(pageTheme, "ปุ่มกลม RS ลากไปวางตรงไหนก็ได้ · แตะเพื่อซ่อน/แสดงหน้าต่าง · ลากแถบชื่อเพื่อย้ายหน้าต่าง · กด - เพื่อพับ", 22)
+
+applyAll()
+showPage("slide")
+
+------------------------------------------------------------------
+-- MAIN LOOP
+------------------------------------------------------------------
+local warned = false
+local uiAcc = 0
+keep(RunService.RenderStepped:Connect(function(dt)
+    if not alive then
+        return
+    end
+    local ok, err = pcall(function()
+        updateSlide(dt)
+        updateGhost()
+    end)
+    if not ok and not warned then
+        warned = true
+        warn("[RS-Toolkit] error: " .. tostring(err))
+    end
+    uiAcc = uiAcc + dt
+    if uiAcc > 0.3 then
+        uiAcc = 0
+        refreshAll()
+    end
+end))
+
+------------------------------------------------------------------
+-- CLEANUP
+------------------------------------------------------------------
+local function cleanup()
+    alive = false
+    for _, c in ipairs(conns) do
+        pcall(function()
+            c:Disconnect()
+        end)
+    end
+    conns = {}
+    for plr in pairs(tags) do
+        destroyTag(plr)
+    end
+    pcall(function()
+        ghostPart:Destroy()
+    end)
+    pcall(function()
+        worldFolder:Destroy()
+    end)
+    pcall(function()
+        gui:Destroy()
+    end)
+    if env.__RS_TOOLKIT_CLEANUP == cleanup then
+        env.__RS_TOOLKIT_CLEANUP = nil
+    end
+end
+env.__RS_TOOLKIT_CLEANUP = cleanup
+
+print("[RS-Toolkit] โหลดแล้ว · ปุ่มกลม RS = ซ่อน/แสดง (ลากย้ายได้)")
