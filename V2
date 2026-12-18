@@ -1,0 +1,1285 @@
+-- Ragdoll Soccer Hub v2 (Delta / Luau)
+-- 1) วงรัศมีรอบผู้เล่นอื่น (ค่าอ่านสดจาก Dribble.Rules ของเกม) เปลี่ยนสีเมื่อเราอยู่ในรัศมี  มีหลายลาย
+-- 2) ขยาย hitbox ของผู้เล่นอื่น (ด้านละ 0-15 studs) เพื่อให้สไลด์/แย่งบอลโดนง่ายขึ้น
+-- 3) Hitbox สี่เหลี่ยมใส แสดงตำแหน่งของเราย้อนตามปิง (ใช้ Data Ping ของ Roblox)
+-- 4) บันทึก Remote (Kick/Dribble/Tackle/Slide/Poke) + ระยะตอนเกิดเหตุ ลงไฟล์ เพื่อใช้ทำระบบคุมทิศทางบอลต่อ
+-- อ้างอิงจาก dump: ตัวละคร = Model แท็ก "MannequinCharacter" (PrimaryPart "Root", attribute Team/DribbleId)
+--                  ลูกบอล = Workspace.Ball (attribute Possessor = DribbleId ของคนที่ครองบอล)
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CollectionService = game:GetService("CollectionService")
+local CoreGui = game:GetService("CoreGui")
+local Stats = game:GetService("Stats")
+
+local LocalPlayer = Players.LocalPlayer
+local genv = (getgenv and getgenv()) or _G
+
+if genv.__RSH_CLEANUP then
+	pcall(genv.__RSH_CLEANUP)
+end
+
+local conns = {}
+local function track(c)
+	table.insert(conns, c)
+	return c
+end
+
+-- ===================== ธีม / สถานะ =====================
+local THEMES = {
+	{ name = "Neon", accent = Color3.fromRGB(0, 212, 170), idle = Color3.fromRGB(0, 220, 255), hit = Color3.fromRGB(255, 70, 90) },
+	{ name = "Toxic", accent = Color3.fromRGB(120, 255, 80), idle = Color3.fromRGB(120, 255, 80), hit = Color3.fromRGB(255, 0, 200) },
+	{ name = "Sunset", accent = Color3.fromRGB(255, 150, 60), idle = Color3.fromRGB(255, 190, 80), hit = Color3.fromRGB(255, 255, 255) },
+	{ name = "Ice", accent = Color3.fromRGB(90, 160, 255), idle = Color3.fromRGB(110, 180, 255), hit = Color3.fromRGB(255, 230, 90) },
+	{ name = "Violet", accent = Color3.fromRGB(160, 110, 255), idle = Color3.fromRGB(180, 130, 255), hit = Color3.fromRGB(80, 255, 160) },
+}
+local STYLE_NAMES = { "วงแหวน", "จานทึบ", "เรดาร์", "เส้นประ", "พัลส์" }
+local REACH_NAMES = { "Report.Reach (เกมรับรายงานสูงสุด)", "Poke.Range (ระยะแย่งบอลยืน)", "ไถลโดยประมาณ (Auto จากความเร็วเรา)", "กำหนดเอง (สไลเดอร์)" }
+
+local S = {
+	rings = true,
+	carrierOnly = true,
+	ringBall = true,
+	reachSrc = 1,
+	custom = 8,
+	style = 1,
+	expand = false,
+	expAmount = 3,
+	expCarrier = false,
+	expBody = false,
+	expShow = false,
+	box = true,
+	pingSrc = 1,
+	pingMul = 1,
+	boxTransp = 0.8,
+	log = false,
+	theme = 1,
+}
+local function theme()
+	return THEMES[S.theme]
+end
+
+local function new(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props or {}) do
+		o[k] = v
+	end
+	if parent then
+		o.Parent = parent
+	end
+	return o
+end
+
+local function horiz(v)
+	return Vector3.new(v.X, 0, v.Z)
+end
+
+-- ===================== ค่าของเกม =====================
+local RULES = { reportReach = 8, pokeRange = 10 }
+local SLIDE = { Decel = 22, EndSpeed = 5, MinSpeed = 9, MaxSpeed = 32, MaxTime = 1.6, Boost = 1.05 }
+local rulesSource = "ค่าจาก dump"
+
+local function findSlide(t, depth, seen)
+	if type(t) ~= "table" or depth > 4 or seen[t] then
+		return nil
+	end
+	seen[t] = true
+	local okS, s = pcall(rawget, t, "Slide")
+	if okS and type(s) == "table" and type(s.Decel) == "number" and type(s.MaxSpeed) == "number" then
+		return s
+	end
+	for _, v in pairs(t) do
+		if type(v) == "table" then
+			local r = findSlide(v, depth + 1, seen)
+			if r then
+				return r
+			end
+		end
+	end
+	return nil
+end
+
+local function loadGameConfig()
+	pcall(function()
+		local shared = ReplicatedStorage:FindFirstChild("Shared")
+		local g = shared and shared:FindFirstChild("Game")
+		if not g then
+			return
+		end
+		local rules = g:FindFirstChild("Dribble") and g.Dribble:FindFirstChild("Rules")
+		if rules and rules:IsA("ModuleScript") then
+			local t = require(rules)
+			if type(t) == "table" then
+				if type(t.Report) == "table" and type(t.Report.Reach) == "number" then
+					RULES.reportReach = t.Report.Reach
+					rulesSource = "อ่านสดจากเกม"
+				end
+				if type(t.Poke) == "table" and type(t.Poke.Range) == "number" then
+					RULES.pokeRange = t.Poke.Range
+				end
+			end
+		end
+		local anim = g:FindFirstChild("MannequinAnimation")
+		if anim and anim:IsA("ModuleScript") then
+			local s = findSlide(require(anim), 0, {})
+			if s then
+				for k in pairs(SLIDE) do
+					if type(s[k]) == "number" then
+						SLIDE[k] = s[k]
+					end
+				end
+			end
+		end
+	end)
+end
+loadGameConfig()
+
+local function predictSlide(speed)
+	if speed < SLIDE.MinSpeed then
+		return nil
+	end
+	local v0 = math.min(speed * SLIDE.Boost, SLIDE.MaxSpeed)
+	local t = math.min(SLIDE.MaxTime, math.max(0, (v0 - SLIDE.EndSpeed) / SLIDE.Decel))
+	return v0 * t - 0.5 * SLIDE.Decel * t * t
+end
+
+-- ===================== ข้อมูลผู้เล่น/เป้าหมาย =====================
+local function getMyChar()
+	local c = Workspace:FindFirstChild(LocalPlayer.Name)
+	if c and c:IsA("Model") then
+		return c
+	end
+	return LocalPlayer.Character
+end
+
+local function rootOf(model)
+	local r = model.PrimaryPart
+	if r and r.Parent then
+		return r
+	end
+	local f = model:FindFirstChild("Root")
+	if f and f:IsA("BasePart") then
+		return f
+	end
+	return nil
+end
+
+local function getPingMs()
+	local stat, attr
+	pcall(function()
+		stat = Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+	end)
+	local a = LocalPlayer:GetAttribute("Ping")
+	if type(a) == "number" then
+		attr = a
+	end
+	if S.pingSrc == 1 then
+		return stat or attr or 0, stat, attr
+	end
+	return attr or stat or 0, stat, attr
+end
+
+local targetsCache, lastTargets = {}, 0
+local function refreshTargets(myChar)
+	local now = os.clock()
+	if now - lastTargets < 0.4 then
+		return
+	end
+	lastTargets = now
+	local list = {}
+	for _, m in ipairs(CollectionService:GetTagged("MannequinCharacter")) do
+		if m ~= myChar and m:IsDescendantOf(Workspace) then
+			local r = rootOf(m)
+			if r then
+				table.insert(list, { model = m, root = r })
+			end
+		end
+	end
+	targetsCache = list
+end
+
+local function getBall()
+	local b = Workspace:FindFirstChild("Ball")
+	if b and b:IsA("BasePart") then
+		return b
+	end
+	return nil
+end
+
+-- ===================== วงรัศมี (SurfaceGui) =====================
+local holder = nil
+local myBoxPart, myBoxSel = nil, nil
+local targetRings = {}
+
+local function newRing()
+	local ring = { tint = {}, last = nil, style = nil, radius = -1, pulseFrame = nil, pulseStroke = nil }
+	ring.part = new("Part", {
+		Name = "ReachRing", Anchored = true, CanCollide = false, CanTouch = false, CanQuery = false, CastShadow = false,
+		Transparency = 0.99, Size = Vector3.new(12, 0.05, 12),
+	}, holder)
+	ring.gui = new("SurfaceGui", {
+		Face = Enum.NormalId.Top, SizingMode = Enum.SurfaceGuiSizingMode.FixedSize, CanvasSize = Vector2.new(512, 512),
+		AlwaysOnTop = true, LightInfluence = 0, Brightness = 1,
+	}, ring.part)
+	return ring
+end
+
+local function ringCircle(ring, scale, thickness, filled, transp)
+	local th = theme()
+	local f = new("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromScale(scale, scale),
+		BackgroundTransparency = filled and transp or 1, BackgroundColor3 = th.idle, BorderSizePixel = 0,
+	}, ring.gui)
+	new("UICorner", { CornerRadius = UDim.new(0.5, 0) }, f)
+	local s = new("UIStroke", { Thickness = thickness, Color = th.idle }, f)
+	table.insert(ring.tint, { s, "Color" })
+	if filled then
+		table.insert(ring.tint, { f, "BackgroundColor3" })
+	end
+	return f, s
+end
+
+local function buildRing(ring, st)
+	for _, c in ipairs(ring.gui:GetChildren()) do
+		c:Destroy()
+	end
+	ring.tint, ring.last, ring.pulseFrame, ring.pulseStroke = {}, nil, nil, nil
+	local th = theme()
+	if st == 1 then
+		ringCircle(ring, 0.98, 9, false)
+	elseif st == 2 then
+		ringCircle(ring, 0.98, 7, true, 0.78)
+	elseif st == 3 then
+		ringCircle(ring, 0.98, 6, true, 0.9)
+		ringCircle(ring, 0.66, 3, false)
+		ringCircle(ring, 0.33, 3, false)
+		for i = 1, 2 do
+			local line = new("Frame", {
+				AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+				Size = i == 1 and UDim2.new(0.98, 0, 0, 3) or UDim2.new(0, 3, 0.98, 0),
+				BackgroundColor3 = th.idle, BackgroundTransparency = 0.5, BorderSizePixel = 0,
+			}, ring.gui)
+			table.insert(ring.tint, { line, "BackgroundColor3" })
+		end
+	elseif st == 4 then
+		local n = 40
+		for i = 0, n - 1 do
+			local a = i / n * math.pi * 2
+			local seg = new("Frame", {
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.new(0.5 + 0.47 * math.cos(a), 0, 0.5 + 0.47 * math.sin(a), 0),
+				Size = UDim2.new(0.05, 0, 0.018, 0), Rotation = math.deg(a) + 90,
+				BackgroundColor3 = th.idle, BorderSizePixel = 0,
+			}, ring.gui)
+			table.insert(ring.tint, { seg, "BackgroundColor3" })
+		end
+	else
+		ringCircle(ring, 0.98, 7, false)
+		local f, s = ringCircle(ring, 0.2, 5, false)
+		ring.pulseFrame, ring.pulseStroke = f, s
+	end
+	ring.style = st
+end
+
+local function ringSetTint(ring, color)
+	if ring.last == color then
+		return
+	end
+	ring.last = color
+	for _, e in ipairs(ring.tint) do
+		pcall(function()
+			e[1][e[2]] = color
+		end)
+	end
+end
+
+local function ringUpdate(ring, R, x, gy, z, color, now)
+	if ring.style ~= S.style then
+		buildRing(ring, S.style)
+	end
+	if math.abs(R - ring.radius) > 0.01 then
+		ring.radius = R
+		ring.part.Size = Vector3.new(R * 2, 0.05, R * 2)
+	end
+	ring.part.CFrame = CFrame.new(x, gy + 0.1, z)
+	ringSetTint(ring, color)
+	ring.gui.Enabled = true
+	if ring.pulseFrame and ring.pulseStroke then
+		local ph = (now * 0.7) % 1
+		ring.pulseFrame.Size = UDim2.fromScale(0.15 + 0.83 * ph, 0.15 + 0.83 * ph)
+		ring.pulseStroke.Transparency = ph
+	end
+end
+
+local function dropRing(key)
+	local r = targetRings[key]
+	if r then
+		pcall(function() r.part:Destroy() end)
+		targetRings[key] = nil
+	end
+end
+
+local function ensureHolder()
+	local cam = Workspace.CurrentCamera
+	if not cam then
+		return false
+	end
+	if holder and holder.Parent == cam then
+		return true
+	end
+	if holder then
+		pcall(function() holder:Destroy() end)
+	end
+	holder = new("Folder", { Name = "RSHViz" }, cam)
+	myBoxPart, myBoxSel = nil, nil
+	targetRings = {}
+	return true
+end
+
+local function ensureBox()
+	if myBoxPart and myBoxPart.Parent then
+		return
+	end
+	myBoxPart = new("Part", {
+		Name = "PingBox", Anchored = true, CanCollide = false, CanTouch = false, CanQuery = false, CastShadow = false,
+		Material = Enum.Material.SmoothPlastic, Transparency = S.boxTransp, Color = theme().accent, Size = Vector3.new(3, 6, 3),
+	}, holder)
+	myBoxSel = new("SelectionBox", { Adornee = myBoxPart, LineThickness = 0.04, Color3 = theme().accent, SurfaceTransparency = 1 }, myBoxPart)
+end
+
+-- ===================== ขยาย hitbox ผู้เล่นอื่น =====================
+local EXP_LIMBS = { "LeftFoot", "RightFoot", "LeftShin", "RightShin", "LeftThigh", "RightThigh", "Pelvis" }
+local EXP_BODY = { "Chest", "Head", "LeftUpperArm", "RightUpperArm", "LeftForearm", "RightForearm", "LeftHand", "RightHand" }
+local expRec = {} -- [part] = {orig, applied, tr}
+
+local function restorePart(p, rec)
+	pcall(function()
+		if p and p.Parent then
+			p.Size = rec.orig
+			p.Transparency = rec.tr
+		end
+	end)
+end
+
+local function restoreAllExpansion()
+	for p, rec in pairs(expRec) do
+		restorePart(p, rec)
+	end
+	expRec = {}
+end
+
+local function applyExpansion(models)
+	local active = {}
+	if S.expand and S.expAmount > 0 then
+		local add = Vector3.new(1, 1, 1) * (S.expAmount * 2)
+		for _, m in ipairs(models) do
+			local function handle(name)
+				local p = m:FindFirstChild(name)
+				if p and p:IsA("BasePart") then
+					active[p] = true
+					local rec = expRec[p]
+					if not rec then
+						rec = { orig = p.Size, applied = nil, tr = p.Transparency }
+						expRec[p] = rec
+					end
+					local cur = p.Size
+					-- ถ้าเกมเปลี่ยนขนาดเอง (ไม่ใช่ค่าเดิม/ค่าที่เราตั้ง) ให้ถือเป็นขนาดเดิมใหม่
+					if rec.applied and (cur - rec.applied).Magnitude > 0.05 and (cur - rec.orig).Magnitude > 0.05 then
+						rec.orig = cur
+					end
+					local want = rec.orig + add
+					if (cur - want).Magnitude > 0.01 then
+						p.Size = want
+					end
+					rec.applied = want
+					p.Transparency = S.expShow and 0.82 or rec.tr
+				end
+			end
+			for _, n in ipairs(EXP_LIMBS) do handle(n) end
+			if S.expBody then
+				for _, n in ipairs(EXP_BODY) do handle(n) end
+			end
+		end
+	end
+	for p, rec in pairs(expRec) do
+		if not active[p] then
+			restorePart(p, rec)
+			expRec[p] = nil
+		end
+	end
+end
+
+-- ===================== ลูปหลัก =====================
+local hist = {}
+local lastPos, speedEst = nil, 0
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local info = {
+	reach = 8, reachName = "", speed = 0, pingMs = 0, delayMs = 0, stat = nil, attr = nil,
+	carrier = nil, inside = false, nearestD = nil, nearestKind = "", rings = 0, expCount = 0, slideAuto = nil,
+}
+
+local function sampleHistory(tTarget)
+	local n = #hist
+	if n == 0 then
+		return nil
+	end
+	if tTarget >= hist[n].t then
+		return hist[n].cf, hist[n].size
+	end
+	for i = n - 1, 1, -1 do
+		local a, b = hist[i], hist[i + 1]
+		if a.t <= tTarget then
+			local f = (tTarget - a.t) / math.max(1e-4, b.t - a.t)
+			return a.cf:Lerp(b.cf, math.clamp(f, 0, 1)), b.size
+		end
+	end
+	return hist[1].cf, hist[1].size
+end
+
+local function currentReach()
+	if S.reachSrc == 1 then
+		return RULES.reportReach
+	elseif S.reachSrc == 2 then
+		return RULES.pokeRange
+	elseif S.reachSrc == 3 then
+		local r = predictSlide(speedEst)
+		info.slideAuto = r
+		return r or S.custom
+	end
+	return S.custom
+end
+
+track(RunService.RenderStepped:Connect(function(dt)
+	local char = getMyChar()
+	local root = char and rootOf(char)
+	if not root or not ensureHolder() then
+		for k in pairs(targetRings) do
+			dropRing(k)
+		end
+		if myBoxPart then myBoxPart.Transparency = 1 end
+		if myBoxSel then myBoxSel.Visible = false end
+		hist, lastPos = {}, nil
+		return
+	end
+	ensureBox()
+
+	local now = os.clock()
+	local pos = root.Position
+	if lastPos and dt > 0 then
+		local d = horiz(pos - lastPos).Magnitude / dt
+		if d < 200 then
+			speedEst = speedEst * 0.7 + d * 0.3
+		end
+	end
+	lastPos = pos
+	info.speed = speedEst
+
+	-- ประวัติตำแหน่งตัวเรา (bounding box)
+	local okB, bcf, bsz = pcall(function() return char:GetBoundingBox() end)
+	if okB and bcf then
+		table.insert(hist, { t = now, cf = bcf, size = bsz })
+	end
+	while #hist > 2 and now - hist[1].t > 3 do
+		table.remove(hist, 1)
+	end
+
+	refreshTargets(char)
+
+	-- พื้น (ใช้ร่วมกันทุกวง)
+	local ex = { char, holder }
+	local ball = getBall()
+	if ball then table.insert(ex, ball) end
+	for _, tg in ipairs(targetsCache) do table.insert(ex, tg.model) end
+	rayParams.FilterDescendantsInstances = ex
+	local hit = Workspace:Raycast(pos + Vector3.new(0, 2, 0), Vector3.new(0, -30, 0), rayParams)
+	local gy = hit and hit.Position.Y or (pos.Y - (char:GetAttribute("RootHeight") or 4.7))
+
+	-- ใครครองบอล
+	local myTeam = char:GetAttribute("Team")
+	local possessor = ball and ball:GetAttribute("Possessor")
+	local carrierModel = nil
+	if type(possessor) == "number" and possessor ~= 0 then
+		for _, tg in ipairs(targetsCache) do
+			if tg.model:GetAttribute("DribbleId") == possessor then
+				carrierModel = tg.model
+				break
+			end
+		end
+		if char:GetAttribute("DribbleId") == possessor then
+			carrierModel = char
+		end
+	end
+	info.carrier = carrierModel and carrierModel.Name or nil
+
+	local function isEnemy(m)
+		local team = m:GetAttribute("Team")
+		return not (myTeam ~= nil and team == myTeam)
+	end
+
+	-- รัศมี
+	local R = math.clamp(currentReach(), 0.5, 30)
+	info.reach = R
+	info.reachName = REACH_NAMES[S.reachSrc]
+	local th = theme()
+	local wanted = {}
+	local anyInside, nearestD, nearestK = false, math.huge, ""
+
+	if S.rings then
+		-- เลือกเป้าหมายที่จะวาดวง
+		local list = {}
+		if S.carrierOnly then
+			if carrierModel and carrierModel ~= char and isEnemy(carrierModel) then
+				local r = rootOf(carrierModel)
+				if r then table.insert(list, { key = carrierModel, pos = r.Position, kind = "ผู้ถือบอล" }) end
+			end
+		else
+			local cand = {}
+			for _, tg in ipairs(targetsCache) do
+				if isEnemy(tg.model) then
+					local d = horiz(tg.root.Position - pos).Magnitude
+					if d < 60 then table.insert(cand, { tg = tg, d = d }) end
+				end
+			end
+			table.sort(cand, function(a, b) return a.d < b.d end)
+			for i = 1, math.min(6, #cand) do
+				local tg = cand[i].tg
+				table.insert(list, { key = tg.model, pos = tg.root.Position, kind = (tg.model == carrierModel) and "ผู้ถือบอล" or "ศัตรู" })
+			end
+		end
+		if S.ringBall and ball and (possessor == 0 or possessor == nil) then
+			table.insert(list, { key = "BALL", pos = ball.Position, kind = "ลูกบอลหลุด" })
+		end
+
+		for _, e in ipairs(list) do
+			local d = horiz(e.pos - pos).Magnitude
+			local inside = d <= R
+			if inside then anyInside = true end
+			if d < nearestD then nearestD, nearestK = d, e.kind end
+			local ring = targetRings[e.key]
+			if not ring then
+				ring = newRing()
+				targetRings[e.key] = ring
+			end
+			ringUpdate(ring, R, e.pos.X, gy, e.pos.Z, inside and th.hit or th.idle, now)
+			wanted[e.key] = true
+		end
+	end
+	for k in pairs(targetRings) do
+		if not wanted[k] then
+			dropRing(k)
+		end
+	end
+	info.inside = anyInside
+	info.nearestD = nearestD < math.huge and nearestD or nil
+	info.nearestKind = nearestK
+	info.rings = 0
+	for _ in pairs(targetRings) do info.rings += 1 end
+
+	-- ขยาย hitbox ผู้เล่นอื่น
+	local expModels = {}
+	if S.expand then
+		for _, tg in ipairs(targetsCache) do
+			if isEnemy(tg.model) and ((not S.expCarrier) or tg.model == carrierModel) then
+				table.insert(expModels, tg.model)
+			end
+		end
+	end
+	applyExpansion(expModels)
+	info.expCount = #expModels
+
+	-- Hitbox ตำแหน่งตามปิง
+	local ping, stat, attr = getPingMs()
+	info.pingMs, info.stat, info.attr = ping, stat, attr
+	local delay = (ping / 1000) * S.pingMul
+	info.delayMs = delay * 1000
+	if S.box then
+		local cf, sz = sampleHistory(now - delay)
+		if cf then
+			myBoxPart.Size = Vector3.new(math.max(sz.X, 2), math.max(sz.Y, 2), math.max(sz.Z, 2))
+			myBoxPart.CFrame = cf
+			myBoxPart.Transparency = S.boxTransp
+			myBoxPart.Color = th.accent
+			myBoxSel.Color3 = th.accent
+			myBoxSel.Visible = true
+		end
+	else
+		myBoxPart.Transparency = 1
+		myBoxSel.Visible = false
+	end
+end))
+
+-- ===================== บันทึก Remote (ส่งให้ผมทำระบบคุมบอล) =====================
+local Log = { on = false, buf = {}, path = nil, counts = {}, startedAt = 0, lines = 0, started = false }
+local LOG_PAT = { "kick", "dribble", "tackle", "slide", "poke", "possess", "skillmove" }
+
+local function pathOf(inst)
+	local chain, cur, guard = {}, inst, 0
+	while cur and cur ~= game and guard < 40 do
+		guard += 1
+		local ok, n = pcall(function() return cur.Name end)
+		table.insert(chain, 1, ok and tostring(n) or "?")
+		local okP, p = pcall(function() return cur.Parent end)
+		cur = okP and p or nil
+	end
+	return table.concat(chain, ".")
+end
+
+local function serialize(v, depth)
+	depth = depth or 0
+	local t = typeof(v)
+	if t == "string" then
+		return string.format("%q", string.sub(v, 1, 200))
+	elseif t == "number" then
+		return (v % 1 == 0) and tostring(v) or string.format("%.4f", v)
+	elseif t == "boolean" or t == "nil" then
+		return tostring(v)
+	elseif t == "Vector3" then
+		return string.format("V3(%.3f, %.3f, %.3f)", v.X, v.Y, v.Z)
+	elseif t == "Vector2" then
+		return string.format("V2(%.3f, %.3f)", v.X, v.Y)
+	elseif t == "CFrame" then
+		local c = { v:GetComponents() }
+		local parts = {}
+		for i = 1, 12 do parts[i] = string.format("%.3f", c[i]) end
+		return "CF(" .. table.concat(parts, ",") .. ")"
+	elseif t == "Instance" then
+		return "<" .. pathOf(v) .. ">"
+	elseif t == "EnumItem" then
+		return tostring(v)
+	elseif t == "buffer" then
+		local ok, res = pcall(function()
+			local len = buffer.len(v)
+			local bytes = {}
+			for i = 0, math.min(len, 96) - 1 do
+				table.insert(bytes, buffer.readu8(v, i))
+			end
+			return string.format("buffer(len=%d)[%s]", len, table.concat(bytes, ","))
+		end)
+		return ok and res or "<buffer>"
+	elseif t == "table" then
+		if depth >= 3 then return "{...}" end
+		local parts, n = {}, 0
+		for k, val in pairs(v) do
+			n += 1
+			if n > 24 then
+				table.insert(parts, "...")
+				break
+			end
+			table.insert(parts, "[" .. serialize(k, depth + 1) .. "]=" .. serialize(val, depth + 1))
+		end
+		return "{" .. table.concat(parts, ", ") .. "}"
+	end
+	return "<" .. t .. ">"
+end
+
+local function contextString()
+	local parts = {}
+	local char = getMyChar()
+	local root = char and rootOf(char)
+	local ball = getBall()
+	if root then
+		table.insert(parts, string.format("me=V3(%.2f,%.2f,%.2f) spd=%.1f", root.Position.X, root.Position.Y, root.Position.Z, speedEst))
+	end
+	if ball then
+		table.insert(parts, string.format("ball=V3(%.2f,%.2f,%.2f) possessor=%s", ball.Position.X, ball.Position.Y, ball.Position.Z, tostring(ball:GetAttribute("Possessor"))))
+		if root then
+			table.insert(parts, string.format("dBall=%.2f", horiz(ball.Position - root.Position).Magnitude))
+		end
+	end
+	if root then
+		local best, bestName = math.huge, ""
+		for _, tg in ipairs(targetsCache) do
+			local d = horiz(tg.root.Position - root.Position).Magnitude
+			if d < best then
+				best, bestName = d, tg.model.Name .. "(DribbleId=" .. tostring(tg.model:GetAttribute("DribbleId")) .. ")"
+			end
+		end
+		if best < math.huge then
+			table.insert(parts, string.format("nearest=%s d=%.2f", bestName, best))
+		end
+	end
+	table.insert(parts, string.format("ping=%.0f", (getPingMs())))
+	return table.concat(parts, " ")
+end
+
+local function logLine(kind, text)
+	if not Log.on then
+		return
+	end
+	Log.lines += 1
+	table.insert(Log.buf, string.format("[%.3f] %s %s", os.clock() - Log.startedAt, kind, text))
+end
+
+local function matchesLog(name)
+	local l = string.lower(name)
+	for _, p in ipairs(LOG_PAT) do
+		if string.find(l, p, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function logCall(self, method, ...)
+	if not Log.on then
+		return
+	end
+	local name = pathOf(self)
+	if not matchesLog(name) then
+		return
+	end
+	Log.counts[name] = (Log.counts[name] or 0) + 1
+	local n = Log.counts[name]
+	if n > 80 and n % 10 ~= 0 then
+		return
+	end
+	local args = table.pack(...)
+	local parts = {}
+	for i = 1, args.n do
+		table.insert(parts, serialize(args[i]))
+	end
+	logLine("OUT", string.format("%s:%s(%s) #%d | %s", name, method, table.concat(parts, ", "), n, contextString()))
+end
+
+local function flushLog()
+	if #Log.buf == 0 or not Log.path then
+		return
+	end
+	local data = table.concat(Log.buf, "\n") .. "\n"
+	Log.buf = {}
+	if appendfile and Log.started then
+		pcall(appendfile, Log.path, data)
+	elseif writefile then
+		if Log.started then
+			-- ไม่มี appendfile: อ่านเดิมมาต่อท้าย
+			local old = ""
+			if readfile then
+				local ok, r = pcall(readfile, Log.path)
+				if ok and type(r) == "string" then old = r end
+			end
+			pcall(writefile, Log.path, old .. data)
+		else
+			pcall(writefile, Log.path, data)
+			Log.started = true
+		end
+	end
+	Log.started = true
+end
+
+local function installLogHook()
+	if genv.__RSH_HOOKED then
+		return true
+	end
+	if not (hookmetamethod and getnamecallmethod) then
+		return false
+	end
+	local old
+	local function handler(self, ...)
+		local method = getnamecallmethod()
+		if (method == "FireServer" or method == "InvokeServer") then
+			local fn = genv.__RSH_ONCALL
+			if fn then
+				local mine = false
+				if checkcaller then
+					local okc, r = pcall(checkcaller)
+					mine = okc and r or false
+				end
+				if not mine then
+					pcall(fn, self, method, ...)
+				end
+			end
+		end
+		return old(self, ...)
+	end
+	local wrapped = newcclosure and newcclosure(handler) or handler
+	local ok, res = pcall(function() return hookmetamethod(game, "__namecall", wrapped) end)
+	if ok and res then
+		old = res
+		genv.__RSH_HOOKED = true
+		return true
+	end
+	return false
+end
+
+local refusalConns = {}
+local function connectRefusals()
+	if #refusalConns > 0 then
+		return
+	end
+	pcall(function()
+		local net = ReplicatedStorage:FindFirstChild("Shared") and ReplicatedStorage.Shared:FindFirstChild("Net")
+		if not net then
+			return
+		end
+		for _, n in ipairs({ "RE/DribbleKnockRefused", "RE/DribbleReject", "RE/MannequinTackle", "RE/MannequinSlide", "RE/MannequinPoke" }) do
+			local re = net:FindFirstChild(n)
+			if re and re:IsA("RemoteEvent") then
+				table.insert(refusalConns, re.OnClientEvent:Connect(function(...)
+					if not Log.on then return end
+					local args = table.pack(...)
+					local parts = {}
+					for i = 1, args.n do table.insert(parts, serialize(args[i])) end
+					logLine("IN ", string.format("%s(%s) | %s", n, table.concat(parts, ", "), contextString()))
+				end))
+			end
+		end
+	end)
+end
+
+local logStatusFn = nil
+local function setLog(on)
+	if on == Log.on then
+		return
+	end
+	if on then
+		if not (writefile) then
+			if logStatusFn then logStatusFn("executor ไม่มี writefile") end
+			return
+		end
+		if isfolder and makefolder and not isfolder("Game Dumps") then
+			pcall(makefolder, "Game Dumps")
+		end
+		Log.path = string.format("Game Dumps/RagdollSoccer_RemoteLog_%s.txt", os.date("%H%M%S"))
+		Log.buf, Log.counts, Log.lines, Log.started = {}, {}, 0, false
+		Log.startedAt = os.clock()
+		table.insert(Log.buf, "-- Ragdoll Soccer remote log | " .. os.date("%Y-%m-%d %H:%M:%S"))
+		table.insert(Log.buf, "-- OUT = remote ที่เรายิง, IN = ที่เซิร์ฟเวอร์ส่งกลับ (Refused/Reject = ถูกปฏิเสธ) | หลัง | คือตำแหน่งเรา/บอล/ศัตรูใกล้สุด ณ ตอนนั้น")
+		genv.__RSH_ONCALL = logCall
+		local hooked = installLogHook()
+		connectRefusals()
+		Log.on = true
+		task.spawn(function()
+			while Log.on do
+				task.wait(5)
+				flushLog()
+			end
+		end)
+		if logStatusFn then
+			logStatusFn(hooked and ("กำลังบันทึก -> " .. Log.path) or "บันทึกเฉพาะ IN (executor ไม่รองรับ hookmetamethod)")
+		end
+	else
+		Log.on = false
+		flushLog()
+		if logStatusFn then logStatusFn(string.format("หยุดแล้ว บันทึก %d บรรทัด -> %s", Log.lines, tostring(Log.path))) end
+	end
+end
+
+-- ===================== UI =====================
+local function getUiParent()
+	if gethui then
+		local ok, h = pcall(gethui)
+		if ok and typeof(h) == "Instance" then
+			return h
+		end
+	end
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	return pg or CoreGui
+end
+
+local C = {
+	bg = Color3.fromRGB(16, 18, 25),
+	card = Color3.fromRGB(26, 29, 39),
+	card2 = Color3.fromRGB(37, 41, 55),
+	text = Color3.fromRGB(232, 237, 246),
+	sub = Color3.fromRGB(140, 150, 170),
+	off = Color3.fromRGB(70, 76, 94),
+}
+
+local function corner(o, r)
+	new("UICorner", { CornerRadius = UDim.new(0, r or 8) }, o)
+end
+
+local refreshers = {}
+local function onTheme(fn)
+	table.insert(refreshers, fn)
+	fn()
+end
+
+local uiParent = getUiParent()
+local oldGui = uiParent:FindFirstChild("RagdollSoccerHubUI")
+if oldGui then
+	pcall(function() oldGui:Destroy() end)
+end
+
+local gui = new("ScreenGui", {
+	Name = "RagdollSoccerHubUI", ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 50,
+}, uiParent)
+
+local viewH = 700
+if Workspace.CurrentCamera then
+	viewH = Workspace.CurrentCamera.ViewportSize.Y
+end
+local panelH = math.clamp(viewH - 40, 280, 560)
+
+local panel = new("Frame", {
+	Size = UDim2.new(0, 322, 0, panelH), Position = UDim2.new(0, 14, 0.5, -panelH / 2),
+	BackgroundColor3 = C.bg, BorderSizePixel = 0,
+}, gui)
+corner(panel, 14)
+local panelStroke = new("UIStroke", { Thickness = 1.2, Transparency = 0.35 }, panel)
+onTheme(function() panelStroke.Color = theme().accent end)
+
+local header = new("Frame", { Size = UDim2.new(1, 0, 0, 44), BackgroundColor3 = C.card, BorderSizePixel = 0 }, panel)
+corner(header, 14)
+local headerGrad = new("UIGradient", { Rotation = 0 }, header)
+onTheme(function()
+	headerGrad.Color = ColorSequence.new(theme().accent:Lerp(Color3.fromRGB(26, 29, 39), 0.72), Color3.fromRGB(26, 29, 39))
+end)
+new("TextLabel", {
+	Size = UDim2.new(1, -60, 1, 0), Position = UDim2.new(0, 14, 0, 0), BackgroundTransparency = 1,
+	Text = "⚽ Ragdoll Soccer Hub", TextColor3 = C.text, TextSize = 15, Font = Enum.Font.GothamBold,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, header)
+local minBtn = new("TextButton", {
+	Size = UDim2.new(0, 30, 0, 30), Position = UDim2.new(1, -38, 0, 7), BackgroundColor3 = C.card2,
+	Text = "–", TextColor3 = C.text, TextSize = 18, Font = Enum.Font.GothamBold,
+}, header)
+corner(minBtn, 8)
+
+local duck = new("TextButton", {
+	Size = UDim2.new(0, 46, 0, 46), Position = UDim2.new(0, 14, 0.5, -panelH / 2 - 56),
+	BackgroundColor3 = C.card, Text = "🦆", TextSize = 24, Font = Enum.Font.GothamBold, ZIndex = 5, AutoButtonColor = false,
+}, gui)
+corner(duck, 23)
+local duckStroke = new("UIStroke", { Thickness = 1.5, Transparency = 0.2 }, duck)
+onTheme(function() duckStroke.Color = theme().accent end)
+
+local function togglePanel()
+	panel.Visible = not panel.Visible
+end
+minBtn.MouseButton1Click:Connect(togglePanel)
+
+-- ลากได้ (ถ้าแค่แตะ = สลับซ่อน/แสดง)
+local function makeDraggable(target, handle, onTap)
+	local dragging, dragInput, dragStart, startPos, moved = false, nil, nil, nil, false
+	handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging, moved = true, false
+			dragStart = input.Position
+			startPos = target.Position
+			dragInput = input
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+					if onTap and not moved then
+						onTap()
+					end
+				end
+			end)
+		end
+	end)
+	handle.InputChanged:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement then
+			dragInput = input
+		end
+	end)
+	track(UserInputService.InputChanged:Connect(function(input)
+		if dragging and input == dragInput and dragStart and startPos then
+			local d = input.Position - dragStart
+			if d.Magnitude > 8 then
+				moved = true
+			end
+			if moved or not onTap then
+				target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			end
+		end
+	end))
+end
+makeDraggable(panel, header, nil)
+makeDraggable(duck, duck, togglePanel)
+
+local scroll = new("ScrollingFrame", {
+	Size = UDim2.new(1, -16, 1, -54), Position = UDim2.new(0, 8, 0, 50), BackgroundTransparency = 1,
+	BorderSizePixel = 0, ScrollBarThickness = 3, CanvasSize = UDim2.new(0, 0, 0, 0),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, panel)
+new("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, scroll)
+
+local cardOrder = 0
+local function makeCard(title)
+	cardOrder += 1
+	local card = new("Frame", {
+		Size = UDim2.new(1, -6, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = C.card,
+		BorderSizePixel = 0, LayoutOrder = cardOrder,
+	}, scroll)
+	corner(card, 10)
+	new("UIPadding", {
+		PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 10),
+		PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10),
+	}, card)
+	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, card)
+	local t = new("TextLabel", {
+		Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1, Text = title, TextSize = 14,
+		Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 0, TextColor3 = C.text,
+	}, card)
+	onTheme(function() t.TextColor3 = theme().accent end)
+	return card
+end
+
+local rowOrder = 0
+local function nextRow()
+	rowOrder += 1
+	return rowOrder
+end
+
+local function makeLabel(parent, text, size, color)
+	return new("TextLabel", {
+		Size = UDim2.new(1, 0, 0, size or 30), BackgroundTransparency = 1, Text = text, TextColor3 = color or C.sub,
+		TextSize = 11, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top, LayoutOrder = nextRow(),
+	}, parent)
+end
+
+local function makeToggle(parent, text, default, cb)
+	local row = new("Frame", { Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 1, LayoutOrder = nextRow() }, parent)
+	new("TextLabel", {
+		Size = UDim2.new(1, -56, 1, 0), BackgroundTransparency = 1, Text = text, TextColor3 = C.text, TextSize = 13,
+		Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Left, TextWrapped = true,
+	}, row)
+	local pill = new("TextButton", {
+		Size = UDim2.new(0, 44, 0, 24), Position = UDim2.new(1, -44, 0.5, -12), BackgroundColor3 = C.off,
+		Text = "", AutoButtonColor = false,
+	}, row)
+	corner(pill, 12)
+	local knob = new("Frame", {
+		Size = UDim2.new(0, 18, 0, 18), Position = UDim2.new(0, 3, 0.5, -9),
+		BackgroundColor3 = Color3.fromRGB(255, 255, 255), BorderSizePixel = 0,
+	}, pill)
+	corner(knob, 9)
+	local state = default
+	local function paint(animate)
+		local col = state and theme().accent or C.off
+		local pos = state and UDim2.new(1, -21, 0.5, -9) or UDim2.new(0, 3, 0.5, -9)
+		if animate then
+			TweenService:Create(pill, TweenInfo.new(0.15), { BackgroundColor3 = col }):Play()
+			TweenService:Create(knob, TweenInfo.new(0.15), { Position = pos }):Play()
+		else
+			pill.BackgroundColor3 = col
+			knob.Position = pos
+		end
+	end
+	pill.MouseButton1Click:Connect(function()
+		state = not state
+		paint(true)
+		cb(state)
+	end)
+	onTheme(function() paint(false) end)
+end
+
+local function makeButton(parent, text, cb)
+	local b = new("TextButton", {
+		Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = C.card2, Text = text, TextColor3 = C.text, TextSize = 12,
+		Font = Enum.Font.GothamSemibold, LayoutOrder = nextRow(), TextWrapped = true,
+	}, parent)
+	corner(b, 8)
+	b.MouseButton1Click:Connect(function() cb(b) end)
+	return b
+end
+
+local function makeSlider(parent, title, minV, maxV, defV, step, decimals, cb)
+	local row = new("Frame", { Size = UDim2.new(1, 0, 0, 52), BackgroundTransparency = 1, LayoutOrder = nextRow() }, parent)
+	new("TextLabel", {
+		Size = UDim2.new(0.62, 0, 0, 18), BackgroundTransparency = 1, Text = title, TextColor3 = C.sub, TextSize = 12,
+		Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Left,
+	}, row)
+	local valLbl = new("TextLabel", {
+		Size = UDim2.new(0.38, 0, 0, 18), Position = UDim2.new(0.62, 0, 0, 0), BackgroundTransparency = 1, Text = "",
+		TextColor3 = C.text, TextSize = 13, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Right,
+	}, row)
+	local minus = new("TextButton", {
+		Size = UDim2.new(0, 26, 0, 26), Position = UDim2.new(0, 0, 0, 22), BackgroundColor3 = C.card2,
+		Text = "-", TextColor3 = C.text, TextSize = 16, Font = Enum.Font.GothamBold,
+	}, row)
+	corner(minus, 7)
+	local plus = new("TextButton", {
+		Size = UDim2.new(0, 26, 0, 26), Position = UDim2.new(1, -26, 0, 22), BackgroundColor3 = C.card2,
+		Text = "+", TextColor3 = C.text, TextSize = 16, Font = Enum.Font.GothamBold,
+	}, row)
+	corner(plus, 7)
+	local hit = new("Frame", { Size = UDim2.new(1, -64, 0, 26), Position = UDim2.new(0, 32, 0, 22), BackgroundTransparency = 1 }, row)
+	local bar = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 6), Position = UDim2.new(0, 0, 0.5, -3), BackgroundColor3 = C.off, BorderSizePixel = 0,
+	}, hit)
+	corner(bar, 3)
+	local fill = new("Frame", { Size = UDim2.new(0, 0, 1, 0), BorderSizePixel = 0 }, bar)
+	corner(fill, 3)
+	onTheme(function() fill.BackgroundColor3 = theme().accent end)
+	local knob = new("Frame", {
+		Size = UDim2.new(0, 18, 0, 18), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 0, 0.5, 0),
+		BackgroundColor3 = Color3.fromRGB(255, 255, 255), BorderSizePixel = 0,
+	}, hit)
+	corner(knob, 9)
+
+	local value = defV
+	local function set(v, silent)
+		v = math.clamp(v, minV, maxV)
+		v = math.floor(v / step + 0.5) * step
+		v = math.clamp(v, minV, maxV)
+		value = v
+		local f = (v - minV) / (maxV - minV)
+		fill.Size = UDim2.new(f, 0, 1, 0)
+		knob.Position = UDim2.new(f, 0, 0.5, 0)
+		valLbl.Text = string.format("%." .. tostring(decimals) .. "f", v)
+		if not silent then
+			cb(v)
+		end
+	end
+	local function fromX(x)
+		local w = hit.AbsoluteSize.X
+		if w <= 0 then
+			return
+		end
+		set(minV + (maxV - minV) * math.clamp((x - hit.AbsolutePosition.X) / w, 0, 1))
+	end
+	local sliding = false
+	hit.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			sliding = true
+			scroll.ScrollingEnabled = false
+			fromX(input.Position.X)
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					sliding = false
+					scroll.ScrollingEnabled = true
+				end
+			end)
+		end
+	end)
+	track(UserInputService.InputChanged:Connect(function(input)
+		if sliding and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement) then
+			fromX(input.Position.X)
+		end
+	end))
+	minus.MouseButton1Click:Connect(function() set(value - step) end)
+	plus.MouseButton1Click:Connect(function() set(value + step) end)
+	set(defV, true)
+end
+
+-- ---------- การ์ด 1: รัศมีจริงของเกม ----------
+local cardRing = makeCard("🎯 รัศมีจริงของเกม (รอบผู้เล่นอื่น)")
+makeToggle(cardRing, "แสดงวงรัศมีรอบฝั่งตรงข้าม", S.rings, function(v) S.rings = v end)
+makeToggle(cardRing, "เฉพาะผู้ที่ครองบอล", S.carrierOnly, function(v) S.carrierOnly = v end)
+makeToggle(cardRing, "แสดงวงรอบลูกบอลตอนบอลหลุด", S.ringBall, function(v) S.ringBall = v end)
+local reachBtn
+reachBtn = makeButton(cardRing, "ค่ารัศมี: " .. REACH_NAMES[S.reachSrc], function()
+	S.reachSrc = (S.reachSrc % #REACH_NAMES) + 1
+	reachBtn.Text = "ค่ารัศมี: " .. REACH_NAMES[S.reachSrc]
+end)
+makeSlider(cardRing, "รัศมีกำหนดเอง (studs)", 1, 15, S.custom, 0.5, 1, function(v) S.custom = v end)
+local styleBtn
+styleBtn = makeButton(cardRing, "ลาย: " .. STYLE_NAMES[S.style] .. " (กดเปลี่ยน)", function()
+	S.style = (S.style % #STYLE_NAMES) + 1
+	styleBtn.Text = "ลาย: " .. STYLE_NAMES[S.style] .. " (กดเปลี่ยน)"
+end)
+local ringInfo = makeLabel(cardRing, "...", 62, C.text)
+
+-- ---------- การ์ด 2: ขยาย hitbox ----------
+local cardExp = makeCard("📐 ขยาย Hitbox ผู้เล่นอื่น")
+makeToggle(cardExp, "เปิดขยาย hitbox ฝั่งตรงข้าม", S.expand, function(v) S.expand = v end)
+makeSlider(cardExp, "ขยายออกด้านละ (studs) สูงสุด 15", 0, 15, S.expAmount, 0.5, 1, function(v) S.expAmount = v end)
+makeToggle(cardExp, "เฉพาะผู้ที่ครองบอล", S.expCarrier, function(v) S.expCarrier = v end)
+makeToggle(cardExp, "รวมลำตัว/แขน/หัว (ปกติแค่ขา+สะโพก)", S.expBody, function(v) S.expBody = v end)
+makeToggle(cardExp, "มองเห็นกล่องที่ขยาย", S.expShow, function(v) S.expShow = v end)
+local expInfo = makeLabel(cardExp, "...", 44, C.text)
+makeLabel(cardExp, "ขยายเฉพาะในเครื่องเรา เกมอาจปฏิเสธการแย่งบอลที่ไกลเกินระยะที่เซิร์ฟเวอร์รับ (ดู Report.Reach) ค่ามากๆ อาจทำให้บอลชนกล่องใหญ่ๆ แปลกๆ", 56, C.sub)
+
+-- ---------- การ์ด 3: hitbox ตามปิง ----------
+local cardBox = makeCard("📦 Hitbox ตำแหน่งตามปิง (Roblox)")
+makeToggle(cardBox, "แสดงกล่องใส (ตำแหน่งย้อนตามปิง)", S.box, function(v) S.box = v end)
+local srcBtn
+srcBtn = makeButton(cardBox, "แหล่งปิง: Roblox Data Ping (กดสลับ)", function()
+	S.pingSrc = (S.pingSrc % 2) + 1
+	srcBtn.Text = S.pingSrc == 1 and "แหล่งปิง: Roblox Data Ping (กดสลับ)" or "แหล่งปิง: ค่า Ping ของเกม (กดสลับ)"
+end)
+makeSlider(cardBox, "หน่วงเวลา = ปิง ×", 0.25, 2, S.pingMul, 0.05, 2, function(v) S.pingMul = v end)
+makeSlider(cardBox, "ความโปร่งใสกล่อง", 0.5, 0.97, S.boxTransp, 0.01, 2, function(v) S.boxTransp = v end)
+local pingLbl = makeLabel(cardBox, "...", 44, C.text)
+
+-- ---------- การ์ด 4: บันทึก Remote ----------
+local cardLog = makeCard("📝 บันทึก Remote (เก็บข้อมูลคุมทิศทางบอล)")
+makeLabel(cardLog, "เปิดแล้วเล่นปกติ: เตะ/เลี้ยง/สไลด์/แย่งบอล หลายๆ แบบ แล้วปิด จากนั้นส่งไฟล์ในโฟลเดอร์ Game Dumps ให้ผม (RagdollSoccer_RemoteLog_*.txt) จะได้รู้รูปแบบข้อมูลที่เกมส่ง", 56, C.sub)
+makeToggle(cardLog, "บันทึก Kick/Dribble/Tackle/Slide/Poke", S.log, function(v)
+	S.log = v
+	setLog(v)
+end)
+local logLbl = makeLabel(cardLog, "ยังไม่เริ่ม", 44, C.text)
+logStatusFn = function(t) logLbl.Text = t end
+
+-- ---------- การ์ด 5: ธีม ----------
+local cardTheme = makeCard("🎨 ธีม / สี")
+do
+	local row = new("Frame", { Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1, LayoutOrder = nextRow() }, cardTheme)
+	new("UIListLayout", {
+		FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder,
+	}, row)
+	for i, th in ipairs(THEMES) do
+		local b = new("TextButton", { Size = UDim2.new(0, 34, 0, 34), BackgroundColor3 = th.accent, Text = "", LayoutOrder = i }, row)
+		corner(b, 17)
+		local st = new("UIStroke", { Thickness = 2, Color = Color3.fromRGB(255, 255, 255), Transparency = 1 }, b)
+		onTheme(function() st.Transparency = (S.theme == i) and 0 or 1 end)
+		b.MouseButton1Click:Connect(function()
+			S.theme = i
+			for _, tr in pairs(targetRings) do
+				tr.last = nil
+				tr.style = nil
+			end
+			for _, f in ipairs(refreshers) do
+				pcall(f)
+			end
+		end)
+	end
+end
+makeButton(cardTheme, "ปิดสคริปต์ทั้งหมด (คืนค่า hitbox + ลบ GUI)", function()
+	if genv.__RSH_CLEANUP then
+		genv.__RSH_CLEANUP()
+	end
+end)
+
+-- อัปเดตข้อความสถานะ
+local acc = 0
+track(RunService.Heartbeat:Connect(function(dt)
+	acc += dt
+	if acc < 0.2 then
+		return
+	end
+	acc = 0
+	local l = {}
+	table.insert(l, string.format("รัศมี %.1f studs (%s)", info.reach, rulesSource))
+	if S.reachSrc == 3 and not info.slideAuto then
+		table.insert(l, string.format("ความเร็วต่ำกว่า %d สไลด์ไม่ออก -> ใช้ค่ากำหนดเอง", SLIDE.MinSpeed))
+	end
+	table.insert(l, "ผู้ครองบอล: " .. (info.carrier or "ไม่มี/บอลหลุด"))
+	if info.nearestD then
+		table.insert(l, string.format("%s ห่าง %.1f studs -> %s", info.nearestKind, info.nearestD, info.inside and "✅ อยู่ในรัศมี" or "นอกรัศมี"))
+	else
+		table.insert(l, "ไม่มีวงที่แสดงอยู่")
+	end
+	ringInfo.Text = table.concat(l, "\n")
+	expInfo.Text = string.format("ผู้เล่นที่ถูกขยาย: %d | ขยายด้านละ %.1f studs", info.expCount, S.expAmount)
+	pingLbl.Text = string.format("Roblox ping %s ms | ในเกม %s ms\nย้อนเวลา %.0f ms", info.stat and string.format("%.0f", info.stat) or "?", info.attr and string.format("%.0f", info.attr) or "?", info.delayMs)
+end))
+
+-- ===================== CLEANUP =====================
+genv.__RSH_CLEANUP = function()
+	if Log.on then
+		setLog(false)
+	end
+	genv.__RSH_ONCALL = nil
+	restoreAllExpansion()
+	for _, c in ipairs(refusalConns) do
+		pcall(function() c:Disconnect() end)
+	end
+	for _, c in ipairs(conns) do
+		pcall(function() c:Disconnect() end)
+	end
+	conns = {}
+	pcall(function() gui:Destroy() end)
+	pcall(function() if holder then holder:Destroy() end end)
+	genv.__RSH_CLEANUP = nil
+end
